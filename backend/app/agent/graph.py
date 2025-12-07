@@ -22,6 +22,8 @@ from app.agent.prompts import (
 )
 from pydantic import BaseModel, Field
 import logging
+from app.agent.states import State
+from app.agent.utils import get_user_query
 
 logger = logging.getLogger(__name__)
 
@@ -40,12 +42,6 @@ class QueryGeneration(BaseModel):
     """Structured output for query generation."""
     queries: List[str] = Field(max_length=4)
 
-class RerankingResult(BaseModel):
-    """Structured output for paper reranking."""
-    order: List[str]
-    coverage_score: float = Field(ge=0.0, le=1.0)
-    brief_reasoning: Optional[str] = None
-
 class SynthesisDecision(BaseModel):
     """Structured output for synthesis planning."""
     needs_deep_search: bool
@@ -59,50 +55,37 @@ class SearchToolCall(BaseModel):
                        "search_papers_by_category"]
     query: str
     limit: int = 15
-    reasoning: str  # Why this tool for this query
+    reasoning: str
 
 class SearchPlan(BaseModel):
     """Structured output for search planning."""
-    tool_calls: List[SearchToolCall] = Field(min_items=1, max_items=5)
-    strategy: str  # Overall search strategy explanation
+    tool_calls: List[SearchToolCall] = Field(min_length=1, max_length=5)
+    strategy: str
+
+class RerankingResult(BaseModel):
+    """Structured output for paper reranking."""
+    order: List[str]
+    coverage_score: float = Field(ge=0.0, le=1.0)
+    brief_reasoning: Optional[str] = None
+
 
 # ============================================================================
-# GRAPH STATE
+# GRAPH NODES
 # ============================================================================
-
-class State(BaseModel):
-    messages: Annotated[list, add_messages] = Field(default_factory=list)
-    papers: List[Dict[str, Any]] = Field(default_factory=list)
-    search_queries: List[str] = Field(default_factory=list)
-    iter: int = Field(default=0)
-    max_iters: int = Field(default=3)
-    coverage_score: float = Field(default=0.0)
-    route: Optional[Literal["search","synthesize"]] = Field(default=None)
-
-def get_user_query(messages: list) -> str:
-    """Extract the original user query from the message history."""
-    user_msg = ""
-    for m in messages:
-        if hasattr(m, "type") and m.type == "human":
-            user_msg = m.content
-        elif isinstance(m, dict) and m.get("role") == "user" and m.get("content"):
-            user_msg = m["content"]
-    return user_msg
-
 
 def router(state: State) -> Dict:
-    user_msg = get_user_query(state.messages)
+    user_msg = get_user_query(state["messages"])
     prompt = RouterPrompts.format_decision(
         user_msg=user_msg,
-        num_papers=len(state.papers),
-        coverage_score=state.coverage_score,
-        search_queries=state.search_queries
+        num_papers=len(state.get("papers", [])),
+        coverage_score=state.get("coverage_score", 0.0),
+        search_queries=state.get("search_queries", [])
     )
     
     structured_model = model.with_structured_output(RouterDecision)
     result = structured_model.invoke([
         SystemMessage(content=RouterPrompts.SYSTEM),
-        *state.messages,
+        *state["messages"],
         HumanMessage(content=prompt)
     ])
     
@@ -113,18 +96,18 @@ def search_agent(state: State) -> Dict:
     Unified search agent that generates queries and selects tools.
     Returns ONE AIMessage with MULTIPLE tool_calls to avoid LangGraph tool response mismatch.
     """
-    user_msg = get_user_query(state.messages)
+    user_msg = get_user_query(state["messages"])
     
     # Get search plan with structured output
     prompt = SearchAgentPrompts.format_planning(
         user_msg=user_msg,
-        search_queries=state.search_queries
+        search_queries=state.get("search_queries", [])
     )
     
     structured_model = model.with_structured_output(SearchPlan)
     plan = structured_model.invoke([
         SystemMessage(content=SearchAgentPrompts.SYSTEM),
-        *state.messages,
+        *state["messages"],
         HumanMessage(content=prompt)
     ])
     
@@ -150,8 +133,9 @@ def search_agent(state: State) -> Dict:
     
     # Extract queries for state tracking
     queries = [tc.query for tc in plan.tool_calls]
-    seen = set(q.lower() for q in state.search_queries)
-    merged = state.search_queries + [q for q in queries if q and q.lower() not in seen]
+    search_queries = state.get("search_queries", [])
+    seen = set(q.lower() for q in search_queries)
+    merged = search_queries + [q for q in queries if q and q.lower() not in seen]
     
     return {
         "search_queries": merged[:6],
@@ -164,7 +148,7 @@ def merge_and_rerank(state: State) -> Dict:
     import json
     candidates: List[Dict[str, Any]] = []
     
-    for idx, m in enumerate(state.messages):
+    for idx, m in enumerate(state["messages"]):
         msg_type = getattr(m, 'type', None) or (m.get('type') if isinstance(m, dict) else None)
         msg_class = m.__class__.__name__
         
@@ -189,11 +173,12 @@ def merge_and_rerank(state: State) -> Dict:
                 except:
                     pass
     
+    papers = state.get("papers", [])
     print(f"Total candidates found: {len(candidates)}", file=sys.stderr)
-    print(f"Existing papers in state: {len(state.papers)}", file=sys.stderr)
+    print(f"Existing papers in state: {len(papers)}", file=sys.stderr)
 
     # Deduplicate by arxiv_id and keep best score
-    seen = {p["arxiv_id"]: p for p in state.papers}
+    seen = {p["arxiv_id"]: p for p in papers}
     for c in candidates:
         aid = c["arxiv_id"]
         prev = seen.get(aid)
@@ -212,7 +197,7 @@ def merge_and_rerank(state: State) -> Dict:
     print(f"Merged papers count: {len(merged)}", file=sys.stderr)
 
     # Rerank with LLM (title+abstract snippet) and compute coverage heuristic
-    user_msg = get_user_query(state.messages)
+    user_msg = get_user_query(state["messages"])
     short_list = merged[:30]
     
     print(f"Short list for reranking: {len(short_list)} papers", file=sys.stderr)
@@ -229,7 +214,7 @@ def merge_and_rerank(state: State) -> Dict:
     structured_model = model.with_structured_output(RerankingResult)
     result = structured_model.invoke([
         SystemMessage(content=RerankingPrompts.SYSTEM),
-        *state.messages,
+        *state["messages"],
         HumanMessage(content=prompt)
     ])
     
@@ -250,27 +235,32 @@ def merge_and_rerank(state: State) -> Dict:
 
 def decide_next(state: State):
     """Decide whether to continue searching or synthesize results."""
-    if state.coverage_score >= 0.65 or state.iter + 1 >= state.max_iters:
+    coverage = state.get("coverage_score", 0.0)
+    iter_count = state.get("iter", 0)
+    max_iters = state.get("max_iters", 3)
+    
+    if coverage >= 0.65 or iter_count + 1 >= max_iters:
         return "synthesize"
     return "search_more"
 
 def increment_iter(state: State) -> Dict:
-    return {"iter": state.iter + 1}
+    return {"iter": state.get("iter", 0) + 1}
 
 def synthesize(state: State) -> Dict:
     import sys
-    user_msg = get_user_query(state.messages)
+    user_msg = get_user_query(state["messages"])
+    papers = state.get("papers", [])
     
     # First, determine if we need deep content search
     decision_prompt = SynthesisPrompts.format_decision(
         user_msg=user_msg,
-        num_papers=len(state.papers)
+        num_papers=len(papers)
     )
     
     structured_model = model.with_structured_output(SynthesisDecision)
     decision = structured_model.invoke([
         SystemMessage(content=SynthesisPrompts.DECISION_SYSTEM),
-        *state.messages,
+        *state["messages"],
         HumanMessage(content=decision_prompt)
     ])
     
@@ -280,7 +270,7 @@ def synthesize(state: State) -> Dict:
     
     # If deep search is needed, call vector_search_papers
     detailed_segments = []
-    if needs_deep_search and state.papers:
+    if needs_deep_search and papers:
         print(f"Performing vector search with query: {search_query}", file=sys.stderr)
         try:
             # Call vector_search_papers tool directly
@@ -293,7 +283,7 @@ def synthesize(state: State) -> Dict:
     
     # Build paper details from state
     paper_details = []
-    for p in state.papers[:10]:
+    for p in papers[:10]:
         paper_details.append({
             "arxiv_id": p.get("arxiv_id"),
             "title": p.get("title"),         
@@ -317,7 +307,7 @@ def synthesize(state: State) -> Dict:
     
     final = model.invoke([
         SystemMessage(content=SynthesisPrompts.ANSWER_SYSTEM),
-        *state.messages,
+        *state["messages"],
         HumanMessage(content=answer_prompt)
     ])
     return {"messages": [final]}
@@ -342,7 +332,7 @@ graph_builder.add_node("synthesize", synthesize)
 graph_builder.add_edge(START, "router")
 
 def route_branch(state: State):
-    return "search" if state.route == "search" else "synthesize"
+    return "search" if state.get("route") == "search" else "synthesize"
 
 graph_builder.add_conditional_edges("router", route_branch, {
     "search": "search_agent",
